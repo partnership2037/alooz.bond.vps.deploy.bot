@@ -4,6 +4,8 @@ set -Eeuo pipefail
 APP_DIR="/opt/alooz-vps-bot"
 SERVICE="alooz-vps-bot"
 NODE_MAJOR=20
+MAIN_OWNER_ID="1393482482917314681"
+REPO_RAW_BASE="https://raw.githubusercontent.com/partnership2037/alooz.bond.vps.deploy.bot/main"
 
 clear 2>/dev/null || true
 printf '\n'
@@ -35,6 +37,18 @@ detect_virtualization() {
 }
 detect_virtualization
 
+fetch_bot_js() {
+  # When run locally with bot.js next to install.sh, use that copy;
+  # when run via "bash <(curl ... install.sh)" there is no local bot.js
+  # (dirname "$0" resolves to /dev/fd), so download it from the repo instead.
+  local_src="$(dirname "$0")/bot.js"
+  if [[ -f "$local_src" ]]; then
+    cp "$local_src" "$APP_DIR/bot.js"
+  else
+    curl -fsSL "$REPO_RAW_BASE/bot.js" -o "$APP_DIR/bot.js"
+  fi
+}
+
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates gnupg build-essential python3
 
@@ -47,13 +61,15 @@ if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.n
 fi
 
 mkdir -p "$APP_DIR"
-cp "$(dirname "$0")/bot.js" "$APP_DIR/bot.js"
+fetch_bot_js
 cd "$APP_DIR"
 npm init -y >/dev/null
 npm install --omit=dev discord.js@14
 
 read -r -p "Discord Bot Token: " BOT_TOKEN
-read -r -p "Discord Owner User ID: " OWNER_ID
+echo "Main Owner ID (always has full access): $MAIN_OWNER_ID"
+read -r -p "Extra Owner User ID (optional, Enter to skip): " OWNER_ID
+OWNER_ID="${OWNER_ID:-$MAIN_OWNER_ID}"
 read -r -p "Discord Application ID: " APP_ID
 read -r -p "Guild ID for instant command updates (optional, Enter for global): " GUILD_ID
 
@@ -127,7 +143,9 @@ management_panel() {
     case "$choice" in
       1)
         read -r -p "New Discord Bot Token: " NEW_TOKEN
-        read -r -p "New Discord Owner User ID: " NEW_OWNER
+        echo "Main Owner ID (always has full access): $MAIN_OWNER_ID"
+        read -r -p "New Extra Owner User ID (optional, Enter to skip): " NEW_OWNER
+        NEW_OWNER="${NEW_OWNER:-$MAIN_OWNER_ID}"
         read -r -p "Discord Application ID: " NEW_APP
         read -r -p "Guild ID (optional): " NEW_GUILD
         if [[ -n "$NEW_TOKEN" && "$NEW_OWNER" =~ ^[0-9]{17,20}$ && "$NEW_APP" =~ ^[0-9]{17,20}$ ]]; then
@@ -152,6 +170,7 @@ management_panel() {
         if [[ "$confirm" == "REINSTALL" ]]; then
           systemctl stop "$SERVICE" || true
           cd "$APP_DIR"
+          fetch_bot_js
           npm install --omit=dev discord.js@14
           systemctl start "$SERVICE"
           echo "Bot application reinstalled. Existing config preserved."
@@ -176,6 +195,7 @@ management_panel() {
       7)
         echo "Update dependencies and restart the bot."
         cd "$APP_DIR"
+        fetch_bot_js
         npm install --omit=dev discord.js@14
         systemctl restart "$SERVICE"
         echo "Update completed." ;;
