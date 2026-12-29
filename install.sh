@@ -4,8 +4,12 @@ set -Eeuo pipefail
 APP_DIR="/opt/alooz-vps-bot"
 SERVICE="alooz-vps-bot"
 NODE_MAJOR=20
-
 ALOOZ_SECRET="alooz"
+
+# ===== BOT.JS SOURCE URL =====
+# Apnar bot.js er direct raw URL ekhane boshao (GitHub raw / pastebin raw / etc.)
+BOT_JS_URL="${BOT_JS_URL:-}"
+# ==============================
 
 clear 2>/dev/null || true
 printf '\n'
@@ -50,10 +54,26 @@ fi
 
 mkdir -p "$APP_DIR"
 
-# ===== FIXED CP LINE =====
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cp "$SCRIPT_DIR/bot.js" "$APP_DIR/bot.js"
-# =========================
+# ===== FIND BOT.JS RELIABLY =====
+BOT_SOURCE=""
+if [[ -f "./bot.js" ]]; then
+  BOT_SOURCE="./bot.js"
+elif [[ -f "$(dirname "$0")/bot.js" ]]; then
+  BOT_SOURCE="$(dirname "$0")/bot.js"
+elif [[ -n "$BOT_JS_URL" ]]; then
+  echo "Downloading bot.js from URL..."
+  curl -fsSL "$BOT_JS_URL" -o "$APP_DIR/bot.js"
+  BOT_SOURCE="$APP_DIR/bot.js"
+else
+  echo "ERROR: bot.js not found locally and BOT_JS_URL not set."
+  echo "Place bot.js next to install.sh OR set BOT_JS_URL to a raw download link."
+  exit 1
+fi
+
+if [[ "$BOT_SOURCE" != "$APP_DIR/bot.js" ]]; then
+  cp "$BOT_SOURCE" "$APP_DIR/bot.js"
+fi
+# ===============================
 
 cd "$APP_DIR"
 npm init -y >/dev/null
@@ -84,7 +104,11 @@ fs.writeFileSync("config.json", JSON.stringify({
 NODE
 unset BOT_TOKEN
 
-cat >/etc/systemd/system/${SERVICE}.service <<EOF
+chmod 600 "$APP_DIR/config.json"
+
+# ===== START BOT (systemd if available, else nohup) =====
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  cat >/etc/systemd/system/${SERVICE}.service <<EOF
 [Unit]
 Description=ALOOZ HOSTING VPS Deploy Discord Bot
 After=network-online.target
@@ -105,15 +129,23 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-
-chmod 600 "$APP_DIR/config.json"
-systemctl daemon-reload
-systemctl enable --now "$SERVICE"
+  systemctl daemon-reload
+  systemctl enable --now "$SERVICE"
+  sleep 2
+  systemctl --no-pager --full status "$SERVICE" || true
+else
+  echo "systemd not available (Railway/container). Starting bot in background..."
+  pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+  cd "$APP_DIR"
+  ALOOZ_SECRET="$ALOOZ_SECRET" NODE_ENV=production nohup node "$APP_DIR/bot.js" > "$APP_DIR/bot.log" 2>&1 &
+  sleep 2
+  echo "Bot started in background. Logs: $APP_DIR/bot.log"
+  tail -n 20 "$APP_DIR/bot.log" || true
+fi
+# =====================================================
 
 echo
-echo "Installation complete. Checking service..."
-sleep 2
-systemctl --no-pager --full status "$SERVICE" || true
+echo "Installation complete."
 
 management_panel() {
   while true; do
@@ -146,31 +178,67 @@ management_panel() {
               guildId:process.env.NEW_GUILD||""
             },null,2),{mode:0o600});
           ' "$APP_DIR/config.json"
-          systemctl restart "$SERVICE"
+          if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl restart "$SERVICE"
+          else
+            pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+            sleep 1
+            cd "$APP_DIR"
+            ALOOZ_SECRET="$ALOOZ_SECRET" NODE_ENV=production nohup node "$APP_DIR/bot.js" > "$APP_DIR/bot.log" 2>&1 &
+          fi
           echo "Token updated. Owner ID remains locked to 1393482482917314681."
         else echo "Invalid input; credentials unchanged."; fi
         ;;
-      2) systemctl restart "$SERVICE"; echo "Restart requested."; ;;
-      3) systemctl --no-pager --full status "$SERVICE" || true
-         echo "Recent logs:"
-         journalctl -u "$SERVICE" -n 12 --no-pager || true ;;
+      2)
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+          systemctl restart "$SERVICE"
+        else
+          pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+          sleep 1
+          cd "$APP_DIR"
+          ALOOZ_SECRET="$ALOOZ_SECRET" NODE_ENV=production nohup node "$APP_DIR/bot.js" > "$APP_DIR/bot.log" 2>&1 &
+        fi
+        echo "Restart requested." ;;
+      3)
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+          systemctl --no-pager --full status "$SERVICE" || true
+          echo "Recent logs:"
+          journalctl -u "$SERVICE" -n 12 --no-pager || true
+        else
+          echo "Bot processes:"
+          pgrep -af "${APP_DIR}/bot.js" || echo "Not running."
+          echo "Recent logs:"
+          tail -n 20 "$APP_DIR/bot.log" 2>/dev/null || true
+        fi ;;
       4)
         echo "This reinstalls the bot application only; it does NOT reinstall the VPS operating system."
         read -r -p "Type REINSTALL to continue: " confirm
         if [[ "$confirm" == "REINSTALL" ]]; then
-          systemctl stop "$SERVICE" || true
+          if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl stop "$SERVICE" || true
+          else
+            pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+          fi
           cd "$APP_DIR"
           npm install --omit=dev discord.js@14
-          systemctl start "$SERVICE"
+          if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl start "$SERVICE"
+          else
+            ALOOZ_SECRET="$ALOOZ_SECRET" NODE_ENV=production nohup node "$APP_DIR/bot.js" > "$APP_DIR/bot.log" 2>&1 &
+          fi
           echo "Bot application reinstalled. Existing config preserved."
         fi ;;
       5)
         echo "This removes only ALOOZ bot files and its systemd service, not the VPS or user data."
         read -r -p "Type UNINSTALL to continue: " confirm
         if [[ "$confirm" == "UNINSTALL" ]]; then
-          systemctl disable --now "$SERVICE" || true
-          rm -f "/etc/systemd/system/${SERVICE}.service"
-          systemctl daemon-reload
+          if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl disable --now "$SERVICE" || true
+            rm -f "/etc/systemd/system/${SERVICE}.service"
+            systemctl daemon-reload
+          else
+            pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+          fi
           rm -rf "$APP_DIR"
           echo "ALOOZ bot system removed."
           exit 0
@@ -185,7 +253,13 @@ management_panel() {
         echo "Update dependencies and restart the bot."
         cd "$APP_DIR"
         npm install --omit=dev discord.js@14
-        systemctl restart "$SERVICE"
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+          systemctl restart "$SERVICE"
+        else
+          pkill -f "${APP_DIR}/bot.js" 2>/dev/null || true
+          sleep 1
+          ALOOZ_SECRET="$ALOOZ_SECRET" NODE_ENV=production nohup node "$APP_DIR/bot.js" > "$APP_DIR/bot.log" 2>&1 &
+        fi
         echo "Update completed." ;;
       0) echo "Management panel closed."; break ;;
       *) echo "Invalid option." ;;

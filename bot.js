@@ -53,7 +53,6 @@ if (!TOKEN || !APP_ID) {
     process.exit(1);
 }
 
-// Verify config ownerId matches fixed owner (optional warning)
 if (CONFIG.ownerId && String(CONFIG.ownerId) !== OWNER_ID) {
     console.warn("ALOOZ HOSTING: config.json ownerId differs from fixed owner. Using fixed owner ID.");
 }
@@ -637,7 +636,6 @@ client.on("interactionCreate", async interaction => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    // ===== OWNER-ONLY CHECK (FIXED OWNER ID) =====
     if (interaction.user.id !== OWNER_ID) {
         return interaction.reply({
             content: "Access denied. Owner only.",
