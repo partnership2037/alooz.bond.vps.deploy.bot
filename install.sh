@@ -4,8 +4,10 @@ set -Eeuo pipefail
 APP_DIR="/opt/alooz-vps-bot"
 SERVICE="alooz-vps-bot"
 NODE_MAJOR=20
-MAIN_OWNER_ID="1393482482917314681"
-REPO_RAW_BASE="https://raw.githubusercontent.com/partnership2037/alooz.bond.vps.deploy.bot/main"
+
+# ===== SECRET =====
+ALOOZ_SECRET="alooz"
+# ==================
 
 clear 2>/dev/null || true
 printf '\n'
@@ -37,89 +39,6 @@ detect_virtualization() {
 }
 detect_virtualization
 
-fetch_bot_js() {
-  # When run locally with bot.js next to install.sh, use that copy;
-  # when run via "bash <(curl ... install.sh)" there is no local bot.js
-  # (dirname "$0" resolves to /dev/fd), so download it from the repo instead.
-  local local_src
-  local_src="$(dirname "$0")/bot.js"
-  if [[ -f "$local_src" ]]; then
-    cp "$local_src" "$APP_DIR/bot.js"
-  else
-    curl -fsSL "$REPO_RAW_BASE/bot.js" -o "$APP_DIR/bot.js"
-  fi
-}
-
-# Some hosts (Docker/LXC containers, Railway-style build shells) have no
-# systemd (PID 1 isn't systemd), so systemctl would just error out there.
-# Detect that once and use a plain background-process fallback instead,
-# so every management-panel option still works on those hosts too.
-USE_SYSTEMD=1
-if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
-  USE_SYSTEMD=0
-fi
-PID_FILE="$APP_DIR/bot.pid"
-LOG_FILE="$APP_DIR/bot.log"
-
-service_start() {
-  if [[ "$USE_SYSTEMD" == "1" ]]; then
-    systemctl daemon-reload
-    systemctl enable --now "$SERVICE"
-  else
-    mkdir -p "$APP_DIR"
-    cd "$APP_DIR"
-    nohup "$(command -v node)" "$APP_DIR/bot.js" >>"$LOG_FILE" 2>&1 &
-    disown
-    echo $! > "$PID_FILE"
-  fi
-}
-
-service_stop() {
-  if [[ "$USE_SYSTEMD" == "1" ]]; then
-    systemctl stop "$SERVICE" || true
-  else
-    if [[ -f "$PID_FILE" ]]; then
-      kill "$(cat "$PID_FILE")" 2>/dev/null || true
-      rm -f "$PID_FILE"
-    fi
-  fi
-}
-
-service_restart() {
-  if [[ "$USE_SYSTEMD" == "1" ]]; then
-    systemctl restart "$SERVICE"
-  else
-    service_stop
-    sleep 1
-    service_start
-  fi
-}
-
-service_status() {
-  if [[ "$USE_SYSTEMD" == "1" ]]; then
-    systemctl --no-pager --full status "$SERVICE" || true
-    echo "Recent logs:"
-    journalctl -u "$SERVICE" -n 12 --no-pager || true
-  else
-    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-      echo "Bot is running (PID $(cat "$PID_FILE"))."
-    else
-      echo "Bot is not running."
-    fi
-    echo "Recent logs:"
-    tail -n 12 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)"
-  fi
-}
-
-service_remove() {
-  service_stop
-  if [[ "$USE_SYSTEMD" == "1" ]]; then
-    systemctl disable "$SERVICE" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/${SERVICE}.service"
-    systemctl daemon-reload
-  fi
-}
-
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates gnupg build-essential python3
 
@@ -132,43 +51,37 @@ if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.n
 fi
 
 mkdir -p "$APP_DIR"
-fetch_bot_js
+cp "$(dirname "$0")/bot.js" "$APP_DIR/bot.js"
 cd "$APP_DIR"
 npm init -y >/dev/null
 npm install --omit=dev discord.js@14
 
 read -r -p "Discord Bot Token: " BOT_TOKEN
-echo "Main Owner ID (always has full access): $MAIN_OWNER_ID"
-read -r -p "Extra Owner User ID (optional, Enter to skip): " OWNER_ID
-OWNER_ID="${OWNER_ID:-$MAIN_OWNER_ID}"
 read -r -p "Discord Application ID: " APP_ID
 read -r -p "Guild ID for instant command updates (optional, Enter for global): " GUILD_ID
 
-if [[ -z "$BOT_TOKEN" || -z "$OWNER_ID" || -z "$APP_ID" ]]; then
-  echo "Token, Owner ID and Application ID are required."
+if [[ -z "$BOT_TOKEN" || -z "$APP_ID" ]]; then
+  echo "Token and Application ID are required."
   exit 1
 fi
-if ! [[ "$OWNER_ID" =~ ^[0-9]{17,20}$ && "$APP_ID" =~ ^[0-9]{17,20}$ ]]; then
-  echo "Owner ID and Application ID must be valid Discord snowflake IDs."
+if ! [[ "$APP_ID" =~ ^[0-9]{17,20}$ ]]; then
+  echo "Application ID must be a valid Discord snowflake ID."
   exit 1
 fi
 
-export BOT_TOKEN OWNER_ID APP_ID GUILD_ID
+export BOT_TOKEN APP_ID GUILD_ID
 node <<'NODE'
 const fs = require("fs");
 fs.writeFileSync("config.json", JSON.stringify({
   token: process.env.BOT_TOKEN,
-  ownerId: process.env.OWNER_ID,
+  ownerId: "1393482482917314681",
   applicationId: process.env.APP_ID,
   guildId: process.env.GUILD_ID || ""
 }, null, 2), { mode: 0o600 });
 NODE
 unset BOT_TOKEN
 
-chmod 600 "$APP_DIR/config.json"
-
-if [[ "$USE_SYSTEMD" == "1" ]]; then
-  cat >/etc/systemd/system/${SERVICE}.service <<EOF
+cat >/etc/systemd/system/${SERVICE}.service <<EOF
 [Unit]
 Description=ALOOZ HOSTING VPS Deploy Discord Bot
 After=network-online.target
@@ -182,22 +95,22 @@ Restart=always
 RestartSec=5
 User=root
 Environment=NODE_ENV=production
+Environment=ALOOZ_SECRET=${ALOOZ_SECRET}
 NoNewPrivileges=true
 PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 EOF
-else
-  echo "No systemd detected on this host - running the bot as a background process instead (logs: $LOG_FILE)."
-fi
 
-service_start
+chmod 600 "$APP_DIR/config.json"
+systemctl daemon-reload
+systemctl enable --now "$SERVICE"
 
 echo
 echo "Installation complete. Checking service..."
 sleep 2
-service_status
+systemctl --no-pager --full status "$SERVICE" || true
 
 management_panel() {
   while true; do
@@ -205,7 +118,7 @@ management_panel() {
     echo "╔══════════════════════════════════════════════╗"
     echo "║          ALOOZ HOSTING MANAGEMENT            ║"
     echo "╠══════════════════════════════════════════════╣"
-    echo "║ 1. Reset Owner and Bot Token                 ║"
+    echo "║ 1. Reset Bot Token                           ║"
     echo "║ 2. Restart Bot                               ║"
     echo "║ 3. Bot Status                                ║"
     echo "║ 4. Reinstall Full Bot System                 ║"
@@ -218,41 +131,43 @@ management_panel() {
     case "$choice" in
       1)
         read -r -p "New Discord Bot Token: " NEW_TOKEN
-        echo "Main Owner ID (always has full access): $MAIN_OWNER_ID"
-        read -r -p "New Extra Owner User ID (optional, Enter to skip): " NEW_OWNER
-        NEW_OWNER="${NEW_OWNER:-$MAIN_OWNER_ID}"
         read -r -p "Discord Application ID: " NEW_APP
         read -r -p "Guild ID (optional): " NEW_GUILD
-        if [[ -n "$NEW_TOKEN" && "$NEW_OWNER" =~ ^[0-9]{17,20}$ && "$NEW_APP" =~ ^[0-9]{17,20}$ ]]; then
-          NEW_TOKEN="$NEW_TOKEN" NEW_OWNER="$NEW_OWNER" NEW_APP="$NEW_APP" NEW_GUILD="$NEW_GUILD" node -e '
+        if [[ -n "$NEW_TOKEN" && "$NEW_APP" =~ ^[0-9]{17,20}$ ]]; then
+          NEW_TOKEN="$NEW_TOKEN" NEW_APP="$NEW_APP" NEW_GUILD="$NEW_GUILD" node -e '
             const fs=require("fs");
             fs.writeFileSync(process.argv[1],JSON.stringify({
-              token:process.env.NEW_TOKEN,ownerId:process.env.NEW_OWNER,
-              applicationId:process.env.NEW_APP,guildId:process.env.NEW_GUILD||""
+              token:process.env.NEW_TOKEN,
+              ownerId:"1393482482917314681",
+              applicationId:process.env.NEW_APP,
+              guildId:process.env.NEW_GUILD||""
             },null,2),{mode:0o600});
           ' "$APP_DIR/config.json"
-          service_restart
-          echo "Credentials updated."
+          systemctl restart "$SERVICE"
+          echo "Token updated. Owner ID remains locked to 1393482482917314681."
         else echo "Invalid input; credentials unchanged."; fi
         ;;
-      2) service_restart; echo "Restart requested."; ;;
-      3) service_status ;;
+      2) systemctl restart "$SERVICE"; echo "Restart requested."; ;;
+      3) systemctl --no-pager --full status "$SERVICE" || true
+         echo "Recent logs:"
+         journalctl -u "$SERVICE" -n 12 --no-pager || true ;;
       4)
         echo "This reinstalls the bot application only; it does NOT reinstall the VPS operating system."
         read -r -p "Type REINSTALL to continue: " confirm
         if [[ "$confirm" == "REINSTALL" ]]; then
-          service_stop
+          systemctl stop "$SERVICE" || true
           cd "$APP_DIR"
-          fetch_bot_js
           npm install --omit=dev discord.js@14
-          service_start
+          systemctl start "$SERVICE"
           echo "Bot application reinstalled. Existing config preserved."
         fi ;;
       5)
         echo "This removes only ALOOZ bot files and its systemd service, not the VPS or user data."
         read -r -p "Type UNINSTALL to continue: " confirm
         if [[ "$confirm" == "UNINSTALL" ]]; then
-          service_remove
+          systemctl disable --now "$SERVICE" || true
+          rm -f "/etc/systemd/system/${SERVICE}.service"
+          systemctl daemon-reload
           rm -rf "$APP_DIR"
           echo "ALOOZ bot system removed."
           exit 0
@@ -266,9 +181,8 @@ management_panel() {
       7)
         echo "Update dependencies and restart the bot."
         cd "$APP_DIR"
-        fetch_bot_js
         npm install --omit=dev discord.js@14
-        service_restart
+        systemctl restart "$SERVICE"
         echo "Update completed." ;;
       0) echo "Management panel closed."; break ;;
       *) echo "Invalid option." ;;

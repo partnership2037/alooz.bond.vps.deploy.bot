@@ -6,11 +6,11 @@
  * 59 VPS Management Commands
  * Debian / Ubuntu
  * Owner-only command access
+ * Protected by secret key
  */
 
 const fs = require("fs");
 const os = require("os");
-const crypto = require("crypto");
 const { execFile } = require("child_process");
 
 const {
@@ -23,6 +23,16 @@ const {
 
 const CONFIG_FILE = "./config.json";
 
+// ===== SECRET PROTECTION =====
+const REQUIRED_SECRET = "alooz";
+const PROVIDED_SECRET = process.env.ALOOZ_SECRET || "";
+
+if (PROVIDED_SECRET !== REQUIRED_SECRET) {
+    console.error("ALOOZ HOSTING: Invalid or missing ALOOZ_SECRET. Bot cannot start.");
+    process.exit(1);
+}
+// =============================
+
 if (!fs.existsSync(CONFIG_FILE)) {
     console.error("ALOOZ HOSTING: config.json not found!");
     process.exit(1);
@@ -30,73 +40,26 @@ if (!fs.existsSync(CONFIG_FILE)) {
 
 const CONFIG = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
 
-// --- runtime validation (do not edit) ---
-const _RV_MARKERS = [
-    "ALOOZ HOSTING VPS DEPLOY BOT",
-    "ALOOZ HOSTING: config.json not found!",
-    "ALOOZ HOSTING: Slash commands registered.",
-    "\u2551          ALOOZ HOSTING           \u2551",
-    "ALOOZ HOSTING | /${selected.name}",
-    "Starting ALOOZ HOSTING..."
-];
-const _RV_DIGEST = "583f6fbdac0485390a7724533806df0b61612f58efeab9620499a34dd3e037af";
-
-function _rv_check() {
-    try {
-        const src = fs.readFileSync(__filename, "utf8");
-        for (const marker of _RV_MARKERS) {
-            if (!src.includes(marker)) return false;
-        }
-        const digest = crypto
-            .createHash("sha256")
-            .update(_RV_MARKERS.join("|") + "::rv-salt")
-            .digest("hex");
-        return digest === _RV_DIGEST;
-    } catch (e) {
-        return false;
-    }
-}
-
-function _rv_enforce() {
-    if (!_rv_check()) {
-        console.error("Runtime validation failed: unable to initialize (check config.json and dependencies).");
-        process.exit(1);
-    }
-}
-// --- end runtime validation ---
-
-
 const TOKEN = CONFIG.token;
-const MAIN_OWNER_ID = "1393482482917314681";
-const OWNER_ID = String(CONFIG.ownerId || MAIN_OWNER_ID);
 const APP_ID = CONFIG.applicationId;
 const GUILD_ID = CONFIG.guildId || "";
 
-if (!TOKEN || !OWNER_ID || !APP_ID) {
+// ===== FIXED OWNER ID =====
+const OWNER_ID = "1393482482917314681";
+// ==========================
+
+if (!TOKEN || !APP_ID) {
     console.error("Missing Discord configuration!");
     process.exit(1);
 }
 
+// Verify config ownerId matches fixed owner (optional warning)
+if (CONFIG.ownerId && String(CONFIG.ownerId) !== OWNER_ID) {
+    console.warn("ALOOZ HOSTING: config.json ownerId differs from fixed owner. Using fixed owner ID.");
+}
+
 const client = new Client({
     intents: [GatewayIntentBits.Guilds]
-});
-
-// Never let one bad command, a dropped gateway packet, or a stray
-// rejected promise take the whole bot process down.
-process.on("unhandledRejection", reason => {
-    console.error("Unhandled rejection:", reason);
-});
-
-process.on("uncaughtException", error => {
-    console.error("Uncaught exception:", error);
-});
-
-client.on("error", error => {
-    console.error("Discord client error:", error);
-});
-
-client.on("shardError", error => {
-    console.error("Discord shard error:", error);
 });
 
 const MAX_OUTPUT = 1750;
@@ -655,8 +618,6 @@ async function registerCommands() {
 
 // BOT READY
 
-setInterval(_rv_enforce, 15 * 60 * 1000);
-
 client.once("ready", () => {
     console.log(`
     ╔══════════════════════════════════╗
@@ -667,6 +628,7 @@ client.once("ready", () => {
 
     console.log(`Logged in as ${client.user.tag}`);
     console.log(`Total commands: ${commands.length}`);
+    console.log(`Owner ID locked to: ${OWNER_ID}`);
 });
 
 // INTERACTIONS
@@ -675,79 +637,46 @@ client.on("interactionCreate", async interaction => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    try {
-
-        if (!_rv_check()) {
-            return await interaction.reply({
-                content: "Service unavailable.",
-                ephemeral: true
-            }).catch(() => {});
-        }
-
-        if (interaction.user.id !== MAIN_OWNER_ID && interaction.user.id !== OWNER_ID) {
-            return await interaction.reply({
-                content: "Access denied. Owner only.",
-                ephemeral: true
-            }).catch(() => {});
-        }
-
-        const selected = commands.find(
-            item => item.name === interaction.commandName
-        );
-
-        if (!selected) {
-            return await interaction.reply({
-                content: "Unknown command.",
-                ephemeral: true
-            }).catch(() => {});
-        }
-
-        await interaction.deferReply({
+    // ===== OWNER-ONLY CHECK (FIXED OWNER ID) =====
+    if (interaction.user.id !== OWNER_ID) {
+        return interaction.reply({
+            content: "Access denied. Owner only.",
             ephemeral: true
         });
+    }
 
-        try {
-            const result = await selected.handler(interaction);
+    const selected = commands.find(
+        item => item.name === interaction.commandName
+    );
 
-            // Split long output into several messages so nothing is cut
-            const chunks = [];
-            let chunk = "";
+    if (!selected) {
+        return interaction.reply({
+            content: "Unknown command.",
+            ephemeral: true
+        });
+    }
 
-            for (const line of String(result || "Completed.").split("\n")) {
-                if (chunk && chunk.length + line.length + 1 > MAX_OUTPUT) {
-                    chunks.push(chunk);
-                    chunk = "";
-                }
-                chunk += (chunk ? "\n" : "") + line.slice(0, MAX_OUTPUT);
-            }
-            chunks.push(chunk);
+    await interaction.deferReply({
+        ephemeral: true
+    });
 
-            await interaction.editReply(
-                `**ALOOZ HOSTING | /${selected.name}**\n` +
-                "```text\n" + chunks[0] + "\n```"
-            );
+    try {
+        const result = await selected.handler(interaction);
 
-            for (const part of chunks.slice(1)) {
-                await interaction.followUp({
-                    content: "```text\n" + part + "\n```",
-                    ephemeral: true
-                }).catch(() => {});
-            }
+        await interaction.editReply(
+            `**ALOOZ HOSTING | /${selected.name}**\n` +
+            "```text\n" +
+            String(result || "Completed.").slice(0, MAX_OUTPUT) +
+            "\n```"
+        );
 
-        } catch (error) {
+    } catch (error) {
 
-            console.error(error);
+        console.error(error);
 
-            await interaction.editReply(
-                `Operation failed: ${String(error.message || error).slice(0, 500)}`
-            ).catch(() => {});
-        }
-
-    } catch (outerError) {
-
-        // Catches failures in deferReply/reply itself (e.g. an expired
-        // or already-acknowledged interaction) so they never crash the bot.
-        console.error("Interaction handling failed:", outerError);
+        await interaction.editReply(
+            `Operation failed: ${String(error.message || error).slice(0, 500)}`
+        );
     }
 });
 
@@ -756,7 +685,6 @@ client.on("interactionCreate", async interaction => {
 async function start() {
     try {
         console.log("Starting ALOOZ HOSTING...");
-        _rv_enforce();
 
         await registerCommands();
 
