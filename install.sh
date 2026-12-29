@@ -5,9 +5,7 @@ APP_DIR="/opt/alooz-vps-bot"
 SERVICE="alooz-vps-bot"
 NODE_MAJOR=20
 
-# ===== SECRET =====
 ALOOZ_SECRET="alooz"
-# ==================
 
 clear 2>/dev/null || true
 printf '\n'
@@ -51,7 +49,12 @@ if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.n
 fi
 
 mkdir -p "$APP_DIR"
-cp "$(dirname "$0")/bot.js" "$APP_DIR/bot.js"
+
+# ===== FIXED CP LINE =====
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cp "$SCRIPT_DIR/bot.js" "$APP_DIR/bot.js"
+# =========================
+
 cd "$APP_DIR"
 npm init -y >/dev/null
 npm install --omit=dev discord.js@14
