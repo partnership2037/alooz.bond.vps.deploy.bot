@@ -81,6 +81,24 @@ const client = new Client({
     intents: [GatewayIntentBits.Guilds]
 });
 
+// Never let one bad command, a dropped gateway packet, or a stray
+// rejected promise take the whole bot process down.
+process.on("unhandledRejection", reason => {
+    console.error("Unhandled rejection:", reason);
+});
+
+process.on("uncaughtException", error => {
+    console.error("Uncaught exception:", error);
+});
+
+client.on("error", error => {
+    console.error("Discord client error:", error);
+});
+
+client.on("shardError", error => {
+    console.error("Discord shard error:", error);
+});
+
 const MAX_OUTPUT = 1750;
 
 function execute(file, args = [], timeout = 20000) {
@@ -657,70 +675,79 @@ client.on("interactionCreate", async interaction => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    if (!_rv_check()) {
-        return interaction.reply({
-            content: "Service unavailable.",
-            ephemeral: true
-        });
-    }
-
-    if (interaction.user.id !== MAIN_OWNER_ID && interaction.user.id !== OWNER_ID) {
-        return interaction.reply({
-            content: "Access denied. Owner only.",
-            ephemeral: true
-        });
-    }
-
-    const selected = commands.find(
-        item => item.name === interaction.commandName
-    );
-
-    if (!selected) {
-        return interaction.reply({
-            content: "Unknown command.",
-            ephemeral: true
-        });
-    }
-
-    await interaction.deferReply({
-        ephemeral: true
-    });
-
     try {
-        const result = await selected.handler(interaction);
 
-        // Split long output into several messages so nothing is cut
-        const chunks = [];
-        let chunk = "";
-
-        for (const line of String(result || "Completed.").split("\n")) {
-            if (chunk && chunk.length + line.length + 1 > MAX_OUTPUT) {
-                chunks.push(chunk);
-                chunk = "";
-            }
-            chunk += (chunk ? "\n" : "") + line.slice(0, MAX_OUTPUT);
-        }
-        chunks.push(chunk);
-
-        await interaction.editReply(
-            `**ALOOZ HOSTING | /${selected.name}**\n` +
-            "```text\n" + chunks[0] + "\n```"
-        );
-
-        for (const part of chunks.slice(1)) {
-            await interaction.followUp({
-                content: "```text\n" + part + "\n```",
+        if (!_rv_check()) {
+            return await interaction.reply({
+                content: "Service unavailable.",
                 ephemeral: true
-            });
+            }).catch(() => {});
         }
 
-    } catch (error) {
+        if (interaction.user.id !== MAIN_OWNER_ID && interaction.user.id !== OWNER_ID) {
+            return await interaction.reply({
+                content: "Access denied. Owner only.",
+                ephemeral: true
+            }).catch(() => {});
+        }
 
-        console.error(error);
-
-        await interaction.editReply(
-            `Operation failed: ${String(error.message || error).slice(0, 500)}`
+        const selected = commands.find(
+            item => item.name === interaction.commandName
         );
+
+        if (!selected) {
+            return await interaction.reply({
+                content: "Unknown command.",
+                ephemeral: true
+            }).catch(() => {});
+        }
+
+        await interaction.deferReply({
+            ephemeral: true
+        });
+
+        try {
+            const result = await selected.handler(interaction);
+
+            // Split long output into several messages so nothing is cut
+            const chunks = [];
+            let chunk = "";
+
+            for (const line of String(result || "Completed.").split("\n")) {
+                if (chunk && chunk.length + line.length + 1 > MAX_OUTPUT) {
+                    chunks.push(chunk);
+                    chunk = "";
+                }
+                chunk += (chunk ? "\n" : "") + line.slice(0, MAX_OUTPUT);
+            }
+            chunks.push(chunk);
+
+            await interaction.editReply(
+                `**ALOOZ HOSTING | /${selected.name}**\n` +
+                "```text\n" + chunks[0] + "\n```"
+            );
+
+            for (const part of chunks.slice(1)) {
+                await interaction.followUp({
+                    content: "```text\n" + part + "\n```",
+                    ephemeral: true
+                }).catch(() => {});
+            }
+
+        } catch (error) {
+
+            console.error(error);
+
+            await interaction.editReply(
+                `Operation failed: ${String(error.message || error).slice(0, 500)}`
+            ).catch(() => {});
+        }
+
+    } catch (outerError) {
+
+        // Catches failures in deferReply/reply itself (e.g. an expired
+        // or already-acknowledged interaction) so they never crash the bot.
+        console.error("Interaction handling failed:", outerError);
     }
 });
 

@@ -41,11 +41,82 @@ fetch_bot_js() {
   # When run locally with bot.js next to install.sh, use that copy;
   # when run via "bash <(curl ... install.sh)" there is no local bot.js
   # (dirname "$0" resolves to /dev/fd), so download it from the repo instead.
+  local local_src
   local_src="$(dirname "$0")/bot.js"
   if [[ -f "$local_src" ]]; then
     cp "$local_src" "$APP_DIR/bot.js"
   else
     curl -fsSL "$REPO_RAW_BASE/bot.js" -o "$APP_DIR/bot.js"
+  fi
+}
+
+# Some hosts (Docker/LXC containers, Railway-style build shells) have no
+# systemd (PID 1 isn't systemd), so systemctl would just error out there.
+# Detect that once and use a plain background-process fallback instead,
+# so every management-panel option still works on those hosts too.
+USE_SYSTEMD=1
+if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
+  USE_SYSTEMD=0
+fi
+PID_FILE="$APP_DIR/bot.pid"
+LOG_FILE="$APP_DIR/bot.log"
+
+service_start() {
+  if [[ "$USE_SYSTEMD" == "1" ]]; then
+    systemctl daemon-reload
+    systemctl enable --now "$SERVICE"
+  else
+    mkdir -p "$APP_DIR"
+    cd "$APP_DIR"
+    nohup "$(command -v node)" "$APP_DIR/bot.js" >>"$LOG_FILE" 2>&1 &
+    disown
+    echo $! > "$PID_FILE"
+  fi
+}
+
+service_stop() {
+  if [[ "$USE_SYSTEMD" == "1" ]]; then
+    systemctl stop "$SERVICE" || true
+  else
+    if [[ -f "$PID_FILE" ]]; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      rm -f "$PID_FILE"
+    fi
+  fi
+}
+
+service_restart() {
+  if [[ "$USE_SYSTEMD" == "1" ]]; then
+    systemctl restart "$SERVICE"
+  else
+    service_stop
+    sleep 1
+    service_start
+  fi
+}
+
+service_status() {
+  if [[ "$USE_SYSTEMD" == "1" ]]; then
+    systemctl --no-pager --full status "$SERVICE" || true
+    echo "Recent logs:"
+    journalctl -u "$SERVICE" -n 12 --no-pager || true
+  else
+    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      echo "Bot is running (PID $(cat "$PID_FILE"))."
+    else
+      echo "Bot is not running."
+    fi
+    echo "Recent logs:"
+    tail -n 12 "$LOG_FILE" 2>/dev/null || echo "(no logs yet)"
+  fi
+}
+
+service_remove() {
+  service_stop
+  if [[ "$USE_SYSTEMD" == "1" ]]; then
+    systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/${SERVICE}.service"
+    systemctl daemon-reload
   fi
 }
 
@@ -94,7 +165,10 @@ fs.writeFileSync("config.json", JSON.stringify({
 NODE
 unset BOT_TOKEN
 
-cat >/etc/systemd/system/${SERVICE}.service <<EOF
+chmod 600 "$APP_DIR/config.json"
+
+if [[ "$USE_SYSTEMD" == "1" ]]; then
+  cat >/etc/systemd/system/${SERVICE}.service <<EOF
 [Unit]
 Description=ALOOZ HOSTING VPS Deploy Discord Bot
 After=network-online.target
@@ -114,15 +188,16 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
+else
+  echo "No systemd detected on this host - running the bot as a background process instead (logs: $LOG_FILE)."
+fi
 
-chmod 600 "$APP_DIR/config.json"
-systemctl daemon-reload
-systemctl enable --now "$SERVICE"
+service_start
 
 echo
 echo "Installation complete. Checking service..."
 sleep 2
-systemctl --no-pager --full status "$SERVICE" || true
+service_status
 
 management_panel() {
   while true; do
@@ -156,32 +231,28 @@ management_panel() {
               applicationId:process.env.NEW_APP,guildId:process.env.NEW_GUILD||""
             },null,2),{mode:0o600});
           ' "$APP_DIR/config.json"
-          systemctl restart "$SERVICE"
+          service_restart
           echo "Credentials updated."
         else echo "Invalid input; credentials unchanged."; fi
         ;;
-      2) systemctl restart "$SERVICE"; echo "Restart requested."; ;;
-      3) systemctl --no-pager --full status "$SERVICE" || true
-         echo "Recent logs:"
-         journalctl -u "$SERVICE" -n 12 --no-pager || true ;;
+      2) service_restart; echo "Restart requested."; ;;
+      3) service_status ;;
       4)
         echo "This reinstalls the bot application only; it does NOT reinstall the VPS operating system."
         read -r -p "Type REINSTALL to continue: " confirm
         if [[ "$confirm" == "REINSTALL" ]]; then
-          systemctl stop "$SERVICE" || true
+          service_stop
           cd "$APP_DIR"
           fetch_bot_js
           npm install --omit=dev discord.js@14
-          systemctl start "$SERVICE"
+          service_start
           echo "Bot application reinstalled. Existing config preserved."
         fi ;;
       5)
         echo "This removes only ALOOZ bot files and its systemd service, not the VPS or user data."
         read -r -p "Type UNINSTALL to continue: " confirm
         if [[ "$confirm" == "UNINSTALL" ]]; then
-          systemctl disable --now "$SERVICE" || true
-          rm -f "/etc/systemd/system/${SERVICE}.service"
-          systemctl daemon-reload
+          service_remove
           rm -rf "$APP_DIR"
           echo "ALOOZ bot system removed."
           exit 0
@@ -197,7 +268,7 @@ management_panel() {
         cd "$APP_DIR"
         fetch_bot_js
         npm install --omit=dev discord.js@14
-        systemctl restart "$SERVICE"
+        service_restart
         echo "Update completed." ;;
       0) echo "Management panel closed."; break ;;
       *) echo "Invalid option." ;;
